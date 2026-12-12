@@ -481,7 +481,16 @@ def _codex_refresh_failure_error(response: httpx.Response) -> AuthError:
 
 def refresh_codex_oauth_pure(
     access_token: str, refresh_token: str, *, timeout_seconds: float = 20.0) -> dict[str, Any]:
-    """Refresh Codex OAuth tokens without mutating Hermes auth state."""
+    """Refresh Codex OAuth tokens without mutating Hermes auth state.
+
+    A trusted Harbor Runner can opt into its cluster-wide refresh transaction.
+    The immutable helper uses this same native function for the actual POST
+    (without the opt-in flag) and commits the rotated grant before returning.
+    Ordinary Hermes profiles retain the native local authentication path.
+    """
+    if os.environ.get("ACE_HARBOR_SHARED_OAUTH_ID"):
+        from hermes_cli.harbor_oauth_refresh import shared_codex_refresh
+        return shared_codex_refresh(access_token, refresh_token, timeout_seconds=timeout_seconds)
     from hermes_cli.auth import _nonempty_str, _utc_now_z
     del access_token  # Access token is only used by callers to decide whether to refresh.
     if not _nonempty_str(refresh_token):
