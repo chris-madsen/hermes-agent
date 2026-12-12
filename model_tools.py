@@ -740,7 +740,7 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     # registry; also require membership in the session-scoped catalog.
     # Session-gated GUI tools fail fast with their real reason (#120413):
     # tool_search can never surface them in this session.
-    if underlying_name not in ts.scoped_deferrable_names(current_defs):
+    if underlying_name not in ts.scoped_bridge_names(current_defs):
         return tool_error(ts.scope_block_reason(underlying_name)), None
     # Validate against the deferred tool's concrete schema — the generic
     # ``arguments: object`` bridge schema can't enforce it.
