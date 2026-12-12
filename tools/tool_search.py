@@ -388,6 +388,29 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
             deferrable, max_tokens=listing_budget)
     bridge = bridge_tool_schemas(len(deferrable), listing=listing, listing_form=listing_form,
                                  connections_granted=connections_granted)
+    # The terminal is an ordinary scoped fallback, not a discovery target. A
+    # compact, schema-checked recipe avoids two round trips for common commands
+    # without keeping its large background/process schema in every request.
+    # Respect listing=off, and never advertise a tool outside this session.
+    if config.listing != "off":
+        for td in deferrable:
+            fn = _fn(td)
+            if fn.get("name") != "terminal":
+                continue
+            params = fn.get("parameters", {})
+            props = params.get("properties", {})
+            if (params.get("required") == ["command"]
+                    and props.get("command", {}).get("type") == "string"
+                    and props.get("workdir", {}).get("type") == "string"):
+                call_fn = next(_fn(t) for t in bridge if _fn(t).get("name") == TOOL_CALL_NAME)
+                call_fn["description"] += (
+                    ' For the deferred terminal, invoke directly with '
+                    '{"calls":[{"name":"terminal","arguments":{"command":"<shell command>",'
+                    '"workdir":"<absolute directory>"}}]}; workdir is optional. '
+                    'No search/describe needed for these known arguments. '
+                    'For related read-only file checks, batch bounded extraction of needed fields/lines, '
+                    'not whole files. Describe for other parameters.')
+            break
     tier = 1 if listing_form in ("full", "names", "mixed") else 2
     logger.info(
         "tool_search activated (tier %d): %d core/visible tools kept, %d deferred "

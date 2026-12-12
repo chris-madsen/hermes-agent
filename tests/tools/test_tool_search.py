@@ -627,6 +627,36 @@ class TestCatalogListing:
         )
 
 
+    def test_deferred_terminal_recipe_is_scoped_and_schema_checked(self):
+        from tools.tool_search import assemble_tool_defs, ToolSearchConfig
+        from tools.registry import registry
+        terminal = _td("terminal", "Run a command")
+        terminal["function"]["parameters"] = {
+            "type": "object",
+            "required": ["command"],
+            "properties": {"command": {"type": "string"}, "workdir": {"type": "string"}},
+        }
+        registry.register(name="terminal", handler=lambda args, **kw: "{}",
+                          schema=terminal["function"], toolset="terminal")
+        self._register("mcp_recipe_probe")
+        other = _td("mcp_recipe_probe", "Other tool")
+
+        def description(defs, *, defer, listing="auto"):
+            result = assemble_tool_defs(defs, config=ToolSearchConfig.from_raw({
+                "enabled": "on", "defer": defer, "listing": listing,
+            }))
+            return next(t["function"]["description"] for t in result.tool_defs
+                        if t["function"]["name"] == "tool_call")
+
+        hint = '"name":"terminal","arguments":{"command":'
+        assert hint in description([terminal, other], defer=["terminal", "mcp-listingtest"])
+        assert hint not in description([other], defer=["terminal", "mcp-listingtest"])
+        assert hint not in description([terminal, other], defer=["mcp-listingtest"])
+        assert hint not in description([terminal, other], defer=["terminal", "mcp-listingtest"],
+                                       listing="off")
+        terminal["function"]["parameters"]["required"] = ["command", "workdir"]
+        assert hint not in description([terminal, other], defer=["terminal", "mcp-listingtest"])
+
     def test_assembly_listing_off_keeps_legacy_description(self):
         from tools.tool_search import assemble_tool_defs, ToolSearchConfig
         for i in range(30):
