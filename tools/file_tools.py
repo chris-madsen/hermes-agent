@@ -603,7 +603,8 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     return count
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default",
+                   *, fields: list[str] | None = None) -> str:
     """Read a file with pagination and line numbers.
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
@@ -612,6 +613,11 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
     → negative-result cache → dedup stub → real read.
     """
     try:
+        if fields is not None:
+            from tools.file_structured_read import validate_request
+            validate_request(path, fields)
+            if offset != 1 or limit != DEFAULT_READ_LIMIT:
+                return tool_error("Field selection cannot be combined with offset/limit")
         offset, limit = normalize_read_pagination(offset, limit)
 
         # On the RAW model-supplied string, before any expanduser()/resolve():
@@ -649,6 +655,33 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         block_error = get_read_block_error(str(_resolved))
         if block_error:
             return tool_error(block_error)
+
+        if fields is not None:
+            from tools.file_structured_read import (
+                MAX_INPUT_BYTES, MAX_OUTPUT_CHARS, compact_json, project,
+            )
+            # Preserve the path/device/credential guards above, and do not
+            # establish a write baseline, dedup generation, or full read mark.
+            # Source bytes never enter the returned tool result.
+            if _is_secret_file_arg(str(_resolved)) or _is_secret_file_arg(path):
+                return tool_error("Structured projection is not available for secret-bearing files")
+            file_ops = _get_file_ops(task_id)
+            source = file_ops.read_bounded_bytes(
+                str(_resolved) if _file_ops_uses_host_paths(file_ops) else path, MAX_INPUT_BYTES)
+            if source.error or source.base64_content is None:
+                return tool_error(source.error or "Could not read complete structured document")
+            try:
+                raw = base64.b64decode(source.base64_content, validate=True)
+            except ValueError:
+                return tool_error("Backend returned invalid structured file bytes")
+            if len(raw) != source.file_size or len(raw) > MAX_INPUT_BYTES:
+                return tool_error("Backend returned incomplete or oversized structured file")
+            budget = min(_get_max_read_chars(), MAX_OUTPUT_CHARS)
+            selected = project(raw, path, fields, budget)
+            selected = {"path": path, "projection": True, **selected}
+            if len(compact_json(selected)) > budget:
+                return tool_error("Projection exceeds output budget; request fewer or narrower fields")
+            return compact_json(selected)
 
         extracted = _read_extracted_document(path, _resolved, offset, limit, task_id)
         if extracted is not None:
@@ -1160,15 +1193,23 @@ READ_FILE_SCHEMA = {
     # route we trust (_read_file_schema_overrides). Scanned-page coverage
     # teaching lives in the response-time NEEDS-OCR warning
     # (read_extract.py); the schema doesn't pre-teach it.
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read files. For JSON/YAML/TOML metadata, request only needed fields, not whole files; batch independent projections in reads. For text, read with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
+            "path": {"type": "string", "description": "One file (absolute, relative, or ~/path); omit when using reads"},
+            "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 24,
+                       "description": "Exact JSON pointers in a JSON/YAML/TOML file, e.g. /name, /dependencies/@org~1pkg, /items/0 (~1 = slash, ~0 = tilde). Missing distinct from null. No offset/limit."},
+            "reads": {"type": "array", "minItems": 1, "maxItems": 8,
+                      "items": {"type": "object", "properties": {
+                          "path": {"type": "string"},
+                          "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 24}
+                      }, "required": ["path", "fields"], "additionalProperties": False},
+                      "description": "Batch up to 8 structured field selections (each path and fields). Instead of path/fields/offset/limit."},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
             "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 2000, max: 2000). Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
         },
-        "required": ["path"]
+        "required": []
     }
 }
 
@@ -1310,7 +1351,46 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
+    if "reads" in args:
+        from tools.file_structured_read import (
+            MAX_REQUESTS, MAX_OUTPUT_CHARS, compact_json, validate_request,
+        )
+        reads = args["reads"]
+        if (not isinstance(reads, list) or not 1 <= len(reads) <= MAX_REQUESTS
+                or "path" in args or "fields" in args
+                or args.get("offset", 1) != 1 or args.get("limit", DEFAULT_READ_LIMIT) != DEFAULT_READ_LIMIT):
+            return tool_error("Use either path (optionally fields) or 1–8 reads with path and fields")
+        try:
+            for request in reads:
+                if not isinstance(request, dict) or set(request) != {"path", "fields"}:
+                    raise ValueError("Each read requires exactly path and fields")
+                validate_request(request["path"], request["fields"])
+        except ValueError as exc:
+            return tool_error(str(exc))
+        # One model call, bounded aggregate result. No text reads that might
+        # mark a full write baseline even if their result is later omitted.
+        budget = min(_get_max_read_chars(), MAX_OUTPUT_CHARS)
+        result = {"results": [], "complete": False}
+        for index, request in enumerate(reads):
+            item = json.loads(read_file_tool(**request, task_id=tid))
+            if "path" not in item:
+                item = {"path": request["path"], **item}
+            candidate = {"results": result["results"] + [item], "complete": False, "next_index": index + 1}
+            if len(compact_json(candidate)) > budget:
+                if not result["results"]:
+                    return tool_error("First projection exceeds batch budget; request fewer or narrower fields")
+                result["next_index"] = index
+                return compact_json(result)
+            result["results"].append(item)
+        result["complete"] = all(item.get("complete") is True for item in result["results"])
+        return compact_json(result)
+    if not isinstance(args.get("path"), str) or not args["path"].strip():
+        return tool_error("read_file: provide path or reads")
+    if "fields" in args and args["fields"] is None:
+        return tool_error("fields must be a nonempty array of JSON pointers")
+    kwargs = {"fields": args["fields"]} if "fields" in args else {}
+    return read_file_tool(path=args["path"], offset=args.get("offset", 1),
+                          limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid, **kwargs)
 
 
 def _handle_write_file(args, **kw):
