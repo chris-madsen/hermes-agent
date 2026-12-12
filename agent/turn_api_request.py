@@ -9,6 +9,8 @@ the ``pre_api_request`` hook and the debug dump. Nothing here imports
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import logging
 from typing import Any
 
@@ -38,6 +40,22 @@ def _set_extra_header(api_kwargs: Any, key: str, value: str) -> None:
     _xh = dict(api_kwargs.get("extra_headers") or {})
     _xh[key] = value
     api_kwargs["extra_headers"] = _xh
+
+
+def _request_tool_profile(api_kwargs: Any) -> Any:
+    """Optional metadata-only observation before hook payload truncation."""
+    if not env_var_enabled("HERMES_OBSERVE_REQUEST_COMPONENTS"):
+        return None
+    try:
+        tools = api_kwargs.get("tools") or []
+        if not isinstance(tools, list):
+            return None
+        encoded = json.dumps(tools, ensure_ascii=False, separators=(",", ":"),
+                             allow_nan=False).encode("utf-8")
+        return {"bytes": len(encoded), "count": len(tools),
+                "sha256": hashlib.sha256(encoded).hexdigest()}
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return None
 
 
 def _fire_pre_api_request_hook(
@@ -85,6 +103,8 @@ def _fire_pre_api_request_hook(
                 started_at=api_start_time,
                 middleware_trace=list(_llm_middleware_trace),
                 request=agent._api_request_payload_for_hook(api_kwargs),
+                **({"request_tool_profile": _request_tool_profile(api_kwargs)}
+                   if env_var_enabled("HERMES_OBSERVE_REQUEST_COMPONENTS") else {}),
             )
     except Exception:
         pass
