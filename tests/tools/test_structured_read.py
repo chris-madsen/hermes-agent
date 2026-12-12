@@ -91,7 +91,7 @@ def test_real_shell_backend_and_batch(tmp_path, ops, monkeypatch):
     (tmp_path / "b.json").write_text('{"name":"b","peer":{"a":null}}')
     monkeypatch.setattr("tools.file_tools._get_file_ops", lambda _: fileops)
     req = {"reads": [
-        {"path": "a.json", "fields": ["/name", "/deps/b"]},
+        {"path": "a.json", "fields": ["name", "/deps/b"]},
         {"path": "b.json", "fields": ["/name", "/peer/a", "/absent"]},
     ]}
     r = json.loads(_handle_read_file(req, task_id="structured-batch"))
@@ -122,12 +122,13 @@ def test_local_projection_never_marks_whole_file_read(tmp_path, ops, monkeypatch
 def test_batch_validation_happens_before_any_io():
     with patch("tools.file_tools._get_file_ops") as get_ops:
         for args in (
-            {"reads": [{"path":"a.json","fields":["/name"]}, {"path":"b.json","fields":["bad"]}]},
+            {"reads": [{"path":"a.json","fields":["/name"]}, {"path":"b.json","fields":["bad.path"]}]},
             {"reads": [{"path":"a.json","fields":["/name"]}], "path":"b.json"},
             {"path":"a.json","fields":None},
             {"path":"a.json","fields":["/name"],"offset":2},
             {"path":"a.json","fields":["/~2"]},
             {"path":"a.json","fields":["/x","/x"]},
+            {"path":"a.json","fields":["x","/x"]},
             {"reads": [{"path":"a.json","fields":["/x"]}]*9},
         ):
             assert "error" in json.loads(_handle_read_file(args))
@@ -181,3 +182,13 @@ def test_batch_output_budget_has_explicit_continuation(tmp_path, ops, monkeypatc
 def test_yaml_non_string_mapping_keys_are_not_reported_missing():
     r = project(b"123: value\n", "m.yaml", ["/123"], 2000)
     assert r["complete"] is False and r["errors"] and not r["missing"]
+
+
+def test_top_level_shorthand_canonicalizes_without_guessing_nested_paths():
+    data = b'{"name":"demo","dependencies":{"@org/pkg":"1"},"missing":null}'
+    result = project(data, "m.json", ["name", "/dependencies/@org~1pkg", "missing", "absent"], 1000)
+    assert result == {"fields": {"/name": "demo", "/dependencies/@org~1pkg": "1", "/missing": None},
+                      "missing": ["/absent"], "complete": True}
+    for selectors in (["name", "/name"], ["dependencies.foo"], ["dependencies/foo"], ["/~2"]):
+        with pytest.raises(ValueError):
+            project(data, "m.json", selectors, 1000)
