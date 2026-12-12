@@ -1193,17 +1193,18 @@ READ_FILE_SCHEMA = {
     # route we trust (_read_file_schema_overrides). Scanned-page coverage
     # teaching lives in the response-time NEEDS-OCR warning
     # (read_extract.py); the schema doesn't pre-teach it.
-    "description": "Read files. For JSON/YAML/TOML metadata, request only needed fields, not whole files; batch independent projections in reads. For text, read with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
+    "description": "Read files. For JSON/YAML/TOML metadata, use reads in the first parallel batch; project exact fields, not whole manifests. For inventory, pair projections with native path listing and scoped definition search, not repository-wide content dumps. For text, read with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Documents auto-extract to readable text: .ipynb, Office (.docx/.xlsx/.pptx and legacy .doc/.ppt/.xls), PDF (text layer), OpenDocument, RTF, EPUB, SQLite (.db/.sqlite: schema, row counts, first rows). Cannot read images/binary — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "One file (absolute, relative, or ~/path); omit when using reads"},
-            "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 24,
-                       "description": "Exact JSON pointers in a JSON/YAML/TOML file, e.g. /name, /dependencies/@org~1pkg, /items/0 (~1 = slash, ~0 = tilde). Missing distinct from null. No offset/limit."},
+            "fields": {"type": "array", "items": {"type": "string", "maxLength": 256}, "minItems": 1, "maxItems": 24,
+                       "description": "Top-level names (name) or exact JSON pointers (/dependencies/@org~1pkg, /items/0); results use canonical pointers. Missing distinct from null. No offset/limit."},
             "reads": {"type": "array", "minItems": 1, "maxItems": 8,
                       "items": {"type": "object", "properties": {
                           "path": {"type": "string"},
-                          "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 24}
+                          "fields": {"type": "array", "items": {"type": "string", "maxLength": 256}, "minItems": 1, "maxItems": 24,
+                                     "description": "Same selectors as fields: name or /dependencies/@org~1pkg. Return canonical pointers."}
                       }, "required": ["path", "fields"], "additionalProperties": False},
                       "description": "Batch up to 8 structured field selections (each path and fields). Instead of path/fields/offset/limit."},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},

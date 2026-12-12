@@ -28,6 +28,14 @@ def compact_json(value):
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
+def _canonical_pointer(field):
+    # Simple top-level identifiers are an unambiguous shorthand. Do not
+    # interpret dotted/slashed paths or malformed pointer escapes as keys.
+    if isinstance(field, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", field):
+        return "/" + field
+    return field
+
+
 def validate_request(path, fields):
     """Validate the entire requested shape before any backend access."""
     if not isinstance(path, str) or not path.strip() or len(path) > MAX_PATH_LENGTH or "\0" in path:
@@ -36,13 +44,15 @@ def validate_request(path, fields):
         raise ValueError("Field selection supports .json, .yaml, .yml and .toml only")
     if not isinstance(fields, list) or not 1 <= len(fields) <= MAX_FIELDS:
         raise ValueError("fields must contain 1–24 nonempty JSON pointers")
-    for field in fields:
+    canonical = [_canonical_pointer(field) for field in fields]
+    for field in canonical:
         if (not isinstance(field, str) or not field.startswith("/")
                 or len(field) > MAX_FIELD_LENGTH or "\0" in field
                 or field.count("/") > MAX_DEPTH or re.search(r"~(?![01])", field)):
-            raise ValueError("Use JSON pointers such as /name or /dependencies/@org~1pkg (no root pointer)")
-    if len(set(fields)) != len(fields):
+            raise ValueError("Use a top-level identifier (name) or JSON pointer (/dependencies/@org~1pkg); no root or dotted paths")
+    if len(set(canonical)) != len(canonical):
         raise ValueError("Duplicate field selectors are not allowed")
+    return canonical
 
 
 def _unique_pairs(pairs):
@@ -141,7 +151,7 @@ def _redact(value, depth=0):
 
 
 def project(data: bytes, path: str, fields: list[str], budget: int) -> dict:
-    validate_request(path, fields)
+    fields = validate_request(path, fields)
     if len(data) > MAX_INPUT_BYTES:
         return {"error": "Structured file exceeds input byte limit"}
     try:
