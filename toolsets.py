@@ -468,7 +468,10 @@ def agent_tool_drops(agent: Any) -> frozenset:
     """Tool names *agent* never carries, whatever its toolsets resolved to: the side-agent drops and
     the toolsets its session platform does not get. Applied at load, MCP refresh and prefix restore."""
     from tools.connectors.turn import side_agent_tool_drops
-    return side_agent_tool_drops(agent) | session_platform_tool_drops(getattr(agent, "platform", None))
+    from agent.oneshot_footprint import ONESHOT_HIDDEN_TOOLS, is_single_query_session
+    drops = side_agent_tool_drops(agent) | session_platform_tool_drops(getattr(agent, "platform", None))
+    # Refresh and persisted pins must respect the same finite-session scope.
+    return drops | ONESHOT_HIDDEN_TOOLS if is_single_query_session() else drops
 
 
 def validate_toolset(name: str) -> bool:
