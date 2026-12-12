@@ -4,7 +4,6 @@ tail are protected (iterative summaries, token-budget tail, tool-output pruning 
 import contextlib
 import contextvars
 import copy
-import hashlib
 import json
 import logging
 import sqlite3
@@ -3163,21 +3162,25 @@ class ContextCompressor(
         return min(boundary, len(result) - min_protect)
 
     @staticmethod
-    def _dedupe_tool_results(result: list[dict[str, Any]]) -> int:
-        """Pass 1: keep the newest copy of identical tool results, back-reference older ones."""
+    def _dedupe_tool_results(
+        result: list[dict[str, Any]], call_id_to_tool: dict[str, tuple[str, str]], spared: range,
+    ) -> int:
+        """Back-reference identical surviving bodies, never unread results or skill instructions."""
         pruned = 0
-        content_hashes: set = set()
+        contents: set[str] = set()
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
             content = msg.get("content") or ""
-            # Non-string/multimodal-envelope shapes can't be hashed by text.
-            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
+            if (msg.get("role") != "tool" or not isinstance(content, str)
+                or len(content) < _PRUNE_MIN_CHARS or _is_summary_stub(content)):
                 continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
-            if h in content_hashes:
+            tool_name, _ = call_id_to_tool.get(msg.get("tool_call_id", ""), ("unknown", ""))
+            # A skill's own body carries its loaded-state evidence; an unread
+            # result must be delivered alongside the call that requested it.
+            if i not in spared and tool_name != "skill_view" and content in contents:
                 result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
                 pruned += 1
-            content_hashes.add(h)
+            contents.add(content)
         return pruned
 
     @staticmethod
@@ -3300,15 +3303,14 @@ class ContextCompressor(
         # is not room the round can keep) — the #61932 single-200KB-read case, which must still give way.
         spared = self._spared_pending_tool_round(result)
         prune_boundary = min(prune_boundary, spared.start) if spared else prune_boundary
-        pruned = self._dedupe_tool_results(result)
         # Just-loaded / tail-referenced skills keep full skill_view bodies through the ordinary passes.
         # Without this, a skill loaded moments before a compaction can be demoted to metadata while the
         # model still believes its instructions are in context. See #32106.
         protected_skills = _collect_protected_skill_names(result, prune_boundary)
-        # Pass 2: summarize old tool results. Tool-call arguments are canonical execution
+        # Pass 1: summarize old tool results. Tool-call arguments are canonical execution
         # records and are never rewritten; summary input is bounded separately by
         # _render_tool_call_for_summary().
-        pruned += sum(
+        pruned = sum(
             self._demote_tool_result_at(result, i, call_id_to_tool, min_prune_chars, protected_skills)
             for i in range(max(0, prune_boundary))
         )
@@ -3316,6 +3318,9 @@ class ContextCompressor(
         # compression look ineffective and trip anti-thrash. Newest frames stay live.
         # Newest frames stay live for follow-up QA; unread spared results stay live too. See #92699.
         pruned += _retire_stale_tool_result_images(result, spared=spared)
+        # Dedup after ordinary demotion so a new back-reference has a full body.
+        # Hard tail pressure remains a separate, deliberately lossy fallback.
+        pruned += self._dedupe_tool_results(result, call_id_to_tool, spared)
         if protect_tail_tokens is not None and protect_tail_tokens > 0 and result:
             pruned += self._pressure_demote_tail(
                 result, prune_boundary, protect_tail_tokens, call_id_to_tool, min_prune_chars, spared,
