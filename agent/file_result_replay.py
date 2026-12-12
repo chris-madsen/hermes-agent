@@ -1,7 +1,7 @@
 """Lossless duplicate-file-evidence references on the provider wire copy.
 
-Only a successful, complete, byte-identical result of the same read/search
-request can be referenced. Keep the first body in the actual replay list;
+Only successful, complete identical read/search results or freshly verified
+subsets of structured projections can be referenced. Keep full prior bodies;
 recompute on every request, so compaction never leaves a dangling reference.
 The canonical transcript, result bodies, tool arguments and IDs remain intact.
 """
@@ -39,6 +39,71 @@ def _complete_evidence(name, body):
             and type(value.get("total_lines")) is int and value["total_lines"] > 0)
 
 
+def _projection_rows(body, args):
+    """Strict complete projection shapes, with canonical selectors and exact paths.
+
+    Compare real re-read values, not timestamps, guessed source freshness or
+    an ancestor JSON object. No relative paths (the cwd may have changed).
+    """
+    from tools.file_structured_read import validate_request
+
+    try:
+        value = json.loads(body)
+        if not isinstance(value, dict):
+            return []
+        if "reads" in args:
+            requests = args["reads"]
+            if set(value) != {"results", "complete"} or value["complete"] is not True:
+                return []
+            rows = value["results"]
+            if not isinstance(requests, list) or not isinstance(rows, list) or len(requests) != len(rows):
+                return []
+        else:
+            requests, rows = [args], [value]
+        result = []
+        for request, row in zip(requests, rows):
+            if (not isinstance(request, dict) or not isinstance(row, dict)
+                    or set(row) != {"path", "projection", "fields", "missing", "complete"}
+                    or row["projection"] is not True or row["complete"] is not True):
+                return []
+            path = request.get("path")
+            if not isinstance(path, str) or not path.startswith("/") or row["path"] != path:
+                return []
+            selectors = set(validate_request(path, request.get("fields")))
+            fields, missing = row["fields"], row["missing"]
+            if (not isinstance(fields, dict) or not isinstance(missing, list)
+                    or len(set(missing)) != len(missing) or set(fields) & set(missing)
+                    or set(fields) | set(missing) != selectors):
+                return []
+            # Canonical serialization distinguishes bool/int, null/missing,
+            # changed nested objects and arrays; no approximate equality.
+            entries = {k: ("value", json.dumps(v, sort_keys=True, separators=(",", ":"), allow_nan=False))
+                       for k, v in fields.items()}
+            entries.update({k: ("missing", "") for k in missing})
+            result.append((path, entries))
+        return result
+    except (TypeError, ValueError, RecursionError):
+        return []
+
+
+def _reference_projection(body, args, full_projections):
+    rows = _projection_rows(body, args)
+    if not rows:
+        return None, rows
+    references = []
+    for path, entries in rows:
+        earlier = next((call_id for call_id, previous in full_projections.get(path, ())
+                        if all(previous.get(field) == value for field, value in entries.items())), None)
+        if earlier is None:
+            return None, rows
+        references.append({"path": path, "fields": sorted(entries), "same_projection_as": earlier})
+    ref = json.dumps({"status": "unchanged_projection", "complete": True,
+                      "projections": references,
+                      "message": "Fresh reads verified these exact fields and missing markers match the referenced earlier full results; reuse those values."},
+                     separators=(",", ":"))
+    return (ref if len(ref) < len(body) else None), rows
+
+
 def reference_duplicate_file_results(messages):
     """Mutate ONLY a disposable provider copy; never use persistent caches.
 
@@ -48,6 +113,7 @@ def reference_duplicate_file_results(messages):
     """
     calls = {}
     seen = {}
+    full_projections = {}
     for message in messages:
         role = message.get("role")
         if role == "assistant":
@@ -78,7 +144,18 @@ def reference_duplicate_file_results(messages):
         if key is None:
             continue
         body = message.get("content")
+        # Small full projections can be useful evidence for a later batch;
+        # never treat a reference stub as a full body.
+        if key[0] == "read_file" and isinstance(body, str):
+            ref, rows = _reference_projection(body, json.loads(key[1]), full_projections)
+            if ref is not None:
+                message["content"] = ref
+                continue
+        else:
+            rows = []
         if not _complete_evidence(key[0], body):
+            for path, entries in rows:
+                full_projections.setdefault(path, []).append((call_id, entries))
             continue
         identity = (*key, body)
         first = seen.get(identity)
@@ -92,4 +169,7 @@ def reference_duplicate_file_results(messages):
             }, separators=(",", ":"))
             if len(reference) < len(body):
                 message["content"] = reference
+                continue
+        for path, entries in rows:
+            full_projections.setdefault(path, []).append((call_id, entries))
 
