@@ -1335,6 +1335,11 @@ def build_api_messages(
         # left intact for the native adapters (anthropic/bedrock rebuild signed blocks from it).
         api_messages.append(api_msg)
 
+    # Byte-identical read-only results can reference an earlier full body on
+    # this wire copy. Never rewrite the canonical transcript or guess equality.
+    from agent.file_result_replay import reference_duplicate_file_results
+    reference_duplicate_file_results(api_messages)
+
     # Rows rebuilt from the session DB carry ``[screenshot]`` lines: re-attach the newest retained
     # images on this wire copy (vision.replay_recent_images; native image input only).
     from agent.image_replay import replay_for_agent

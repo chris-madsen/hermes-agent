@@ -1275,6 +1275,68 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(content=raw_content, file_size=file_size,
                           _content_sha256=hashlib.sha256(data).hexdigest())
 
+    def read_bounded_bytes(self, path: str, max_bytes: int) -> ReadResult:
+        """Read a small regular file without display clamping or unbounded I/O.
+
+        Structured projections need complete, undecorated bytes, not a page of
+        line-numbered text. Use the same backend namespace and byte fences as
+        the other file operations. Never return an oversized or partial file
+        as a successful read (absence claims depend on complete parsing).
+        """
+        import stat
+
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
+            return ReadResult(error="Invalid bounded-read size")
+        path = self._expand_path(path)
+        if self._native_read_enabled():
+            full = self._native_path(path)
+            try:
+                fd = os.open(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode):
+                        return self._not_regular_error(path)
+                    if before.st_size > max_bytes:
+                        return ReadResult(error="Structured file exceeds input byte limit", file_size=before.st_size)
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        data = fh.read(max_bytes + 1)
+                    after = os.fstat(fd)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, NotADirectoryError):
+                return ReadResult(error=f"File not found: {path}", not_found=True)
+            except OSError:
+                return ReadResult(error="Could not read structured file")
+            if (len(data) > max_bytes or len(data) != before.st_size
+                    or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                return ReadResult(error="Structured file changed or exceeded input byte limit; retry")
+        else:
+            size, status = self._probe_regular_file(path)
+            if status == "missing":
+                return ReadResult(error=f"File not found: {path}", not_found=True)
+            if status == "not_regular":
+                return self._not_regular_error(path)
+            if status != "ok" or size < 0:
+                return ReadResult(error="Could not determine structured file size on backend")
+            if size > max_bytes:
+                return ReadResult(error="Structured file exceeds input byte limit", file_size=size)
+            arg = self._escape_shell_arg(path)
+            # Even a file that grows after the size probe cannot send more
+            # than max_bytes + 1 bytes. Fences and exact byte count reject
+            # transport truncation, shell noise, and failed head/base64.
+            segments, rc, reply = self._fenced_read(
+                f"if [ -f {arg} ]; then (set -o pipefail; head -c {max_bytes + 1} -- {arg} | base64); else false; fi",
+                f"if [ -f {arg} ]; then wc -c < {arg}; else false; fi")
+            if segments is None or rc != 0 or reply.exit_code != 0:
+                return ReadResult(error="Could not read complete structured file from backend")
+            data = self._decode_base64_sample(segments[0])
+            if (data is None or len(data) > max_bytes or len(data) != size
+                    or not self._matches_size(data, segments[1])):
+                return ReadResult(error="Structured file changed or backend returned incomplete bytes; retry")
+        return ReadResult(base64_content=base64.b64encode(data).decode("ascii"),
+                          file_size=len(data))
+
     def read_file_bytes(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
         """Read binary-safe bytes (as base64) from any shell-backed environment."""
         path = self._expand_path(path)
