@@ -90,3 +90,23 @@ def test_gateway_owned_oneshot_session_takes_its_footprint_from_the_frozen_polic
                                              skills_dir_override=skills)
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")  # inherited by a daemon a -q client auto-started
     assert shape("cli") == ({"skill_manage", "skill_view"}, interactive)
+
+
+def test_native_tool_catalog_and_cache_respect_oneshot_scope(monkeypatch):
+    import model_tools
+    from tools.tool_search import session_tool_names
+    model_tools._clear_tool_defs_cache()
+    try:
+        monkeypatch.delenv('HERMES_SINGLE_QUERY_SESSION', raising=False)
+        interactive_key = model_tools._tool_defs_cache_key(['skills'], None, True)
+        assert 'skill_manage' in model_tools._select_tool_names(['skills'], None, True)
+        monkeypatch.setenv('HERMES_SINGLE_QUERY_SESSION', '1')
+        if interactive_key is not None:
+            assert model_tools._tool_defs_cache_key(['skills'], None, True) != interactive_key
+        assert model_tools._select_tool_names(['skills'], None, True) == {'skill_view', 'skills_list'}
+        raw = model_tools.get_tool_definitions(['skills'], quiet_mode=True, skip_tool_search_assembly=True)
+        assert 'skill_manage' not in session_tool_names(raw)
+        monkeypatch.delenv('HERMES_SINGLE_QUERY_SESSION')
+        assert 'skill_manage' in model_tools._select_tool_names(['skills'], None, True)
+    finally:
+        model_tools._clear_tool_defs_cache()

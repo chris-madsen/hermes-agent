@@ -609,3 +609,24 @@ def test_snapshot_rebuild_never_grants_message_agent_to_unauthorized_sessions(
         assert _message_agent_schema_count(agent) == 0
         assert "message_agent" not in agent.valid_tool_names
         _assert_tool_snapshot_coherent(agent)
+
+@pytest.mark.parametrize('preserve_prefix', [False, True])
+def test_oneshot_refresh_cannot_restore_skill_authoring(monkeypatch, preserve_prefix):
+    monkeypatch.setenv('HERMES_SINGLE_QUERY_SESSION', '1')
+    agent = _agent(['read_file', 'skill_view', 'skill_manage'])
+    names = ['read_file', 'skill_view', 'skill_manage', 'mcp_late']
+    _serve(monkeypatch, [_tool(n) for n in names])
+    _registered(monkeypatch, names)
+    assert _mcp_agent.refresh_agent_mcp_tools(agent, preserve_prefix=preserve_prefix) == {'mcp_late'}
+    assert agent.valid_tool_names == {'read_file', 'skill_view', 'mcp_late'}
+    assert 'skill_manage' not in _mcp_agent.agent_tool_names(agent)
+
+
+def test_oneshot_restore_cannot_carry_authoring_pin(monkeypatch):
+    monkeypatch.setenv('HERMES_SINGLE_QUERY_SESSION', '1')
+    agent = _agent(['skill_view', 'skills_list'], enabled=['skills'])
+    _registered(monkeypatch, ['skill_view', 'skills_list', 'skill_manage'])
+    pin = {'version': _mcp_agent.tool_pin_version(), 'tools': [_tool(n) for n in ('skill_view', 'skill_manage', 'skills_list')]}
+    _mcp_agent.restore_agent_tool_prefix(agent, pin)
+    assert _mcp_agent.agent_tool_names(agent) == ['skill_view', 'skills_list']
+    assert agent.valid_tool_names == {'skill_view', 'skills_list'}
