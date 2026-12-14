@@ -56,6 +56,39 @@ class TestAsyncDeliverySupported:
             clear_session_vars(tokens)
 
 
+    def test_finite_cli_turn_has_no_async_delivery_but_next_interactive_turn_does(self):
+        from gateway.session_finite import finite_turn_scope
+
+        tokens = set_session_vars(platform="cli", chat_id="s1", session_key="s1", async_delivery=True)
+        try:
+            with finite_turn_scope(True):
+                assert async_delivery_supported() is False
+            with finite_turn_scope(False):
+                assert async_delivery_supported() is True
+        finally:
+            clear_session_vars(tokens)
+
+    def test_finite_cli_terminal_preserves_process_but_declines_notification(self):
+        from types import SimpleNamespace
+        from gateway.session_finite import finite_turn_scope
+        from tools.terminal_tool_background import _apply_async_support
+
+        process = SimpleNamespace(id="finite-process")
+        result = {"session_id": process.id}
+        tokens = set_session_vars(platform="cli", chat_id="s1", session_key="s1", async_delivery=True)
+        try:
+            with finite_turn_scope(True):
+                assert _apply_async_support(process, result, True, ["DONE"]) == (False, None)
+            assert result["session_id"] == process.id
+            assert result["notify_on_complete"] is False
+            assert "wait" in result["notify_unsupported"]
+            with finite_turn_scope(False):
+                assert _apply_async_support(process, {}, True, ["DONE"]) == (True, ["DONE"])
+                assert process.watcher_platform == "cli"
+        finally:
+            clear_session_vars(tokens)
+
+
 # ---------------------------------------------------------------------------
 # Stateless runners — issues #53027 / #63142
 # ---------------------------------------------------------------------------

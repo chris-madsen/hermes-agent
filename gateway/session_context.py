@@ -232,7 +232,9 @@ def async_delivery_supported() -> bool:
     registered worker processes: a managed worker exits at its turn boundary, so detached work
     it scheduled would be lost (recovered ``unknown``) and its completion queue has no reader."""
     from agent.runtime_session_store import is_worker_process
-    if os.environ.get("HERMES_KANBAN_TASK") or is_worker_process():
+    from gateway.session_finite import finite_turn_required
+    # A finite CLI admission has no consumer for a subsequent notification turn.
+    if finite_turn_required() is True or os.environ.get("HERMES_KANBAN_TASK") or is_worker_process():
         return False
     value = _SESSION_ASYNC_DELIVERY.get()
     return True if value is _UNSET else bool(value)
