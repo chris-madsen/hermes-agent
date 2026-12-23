@@ -585,11 +585,14 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     return json.dumps(result, ensure_ascii=False)
 
 
-def scoped_deferrable_names(tool_defs: list[dict[str, Any]]) -> frozenset[str]:
+def scoped_deferrable_names(
+    tool_defs: list[dict[str, Any]],
+    config: Optional[ToolSearchConfig] = None,
+) -> frozenset[str]:
     """Deferrable names in the *pre-assembly* ``tool_defs`` of the session scope — the
     universe ``tool_call`` may reach. Gates bridge dispatch AND the executor unwrap so a
     restricted session cannot invoke an out-of-scope tool via the bridge."""
-    config = load_config_readonly()
+    config = config if config is not None else load_config_readonly()
     return frozenset(n for n in _tool_def_names(tool_defs)
                      if n and is_deferrable_tool_name(n, config.effective_defer_tools, config.eager_tools))
 
@@ -601,19 +604,22 @@ def _recoverable_eager_mcp(name: str, config: ToolSearchConfig) -> bool:
     and unregistered names remain ineligible. Only the exact registered name
     explicitly pinned by the active session profile can be recovered.
     """
-    if config.enabled != "on" or name not in config.eager_tools or not name.startswith("mcp__"):
+    if config.enabled == "off" or name not in config.eager_tools or not name.startswith("mcp__"):
         return False
     toolset = _registry_toolset(name)
     return bool(toolset and toolset.startswith("mcp-"))
 
 
-def scoped_bridge_names(tool_defs: list[dict[str, Any]]) -> frozenset[str]:
+def scoped_bridge_names(
+    tool_defs: list[dict[str, Any]],
+    config: Optional[ToolSearchConfig] = None,
+) -> frozenset[str]:
     """Authorized local bridge targets, including explicit eager MCP recovery.
 
     The deferred catalog is unchanged. Both dispatcher and executor must check
     this set against their own pre-assembly session scope before executing.
     """
-    config = load_config_readonly()
+    config = config if config is not None else load_config_readonly()
     deferred = frozenset(n for n in _tool_def_names(tool_defs)
                          if n and is_deferrable_tool_name(n, config.effective_defer_tools, config.eager_tools))
     if not deferred:
@@ -648,6 +654,7 @@ def scope_block_reason(name: str) -> str:
 
 
 def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[Iterable[str]] = None,
+                            config: Optional[ToolSearchConfig] = None,
                             ) -> tuple[Optional[str], dict[str, Any], Optional[str]]:
     """Parse a ``tool_call`` invocation into (underlying_name, args, error_msg).
 
@@ -679,17 +686,22 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
 
     name = entries[0]["name"]
     raw_args = entries[0]["arguments"]
-    unavailable = session_unavailable_error(name, session_tool_names)
+    session_names = frozenset(session_tool_names) if session_tool_names is not None else None
+    unavailable = session_unavailable_error(name, session_names)
     if unavailable:
         return None, {}, unavailable
-    config = load_config_readonly()
+    config = config if config is not None else load_config_readonly()
     if not is_deferrable_tool_name(name, config.effective_defer_tools, config.eager_tools):
         # Recover only a fully qualified, registered, explicitly pinned MCP name.
-        # The executor/planner may not have session names yet; the dispatcher and
-        # executor independently enforce scoped_bridge_names and schema validation.
+        # Keep agreement with scoped_bridge_names: when session_tool_names is provided
+        # and has no deferrable tools, do not admit eager MCP via the bridge.
+        has_deferred = (
+            True if session_names is None
+            else any(is_deferrable_tool_name(n, config.effective_defer_tools, config.eager_tools) for n in session_names)
+        )
         if (not _recoverable_eager_mcp(name, config)
-                or (session_tool_names is not None and name not in session_tool_names)):
-            return None, {}, not_deferrable_error(name, session_tool_names)
+                or (session_names is not None and (name not in session_names or not has_deferred))):
+            return None, {}, not_deferrable_error(name, session_names)
     return name, raw_args, None
 
 
