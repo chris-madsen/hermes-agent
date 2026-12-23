@@ -3318,13 +3318,13 @@ class ContextCompressor(
         # compression look ineffective and trip anti-thrash. Newest frames stay live.
         # Newest frames stay live for follow-up QA; unread spared results stay live too. See #92699.
         pruned += _retire_stale_tool_result_images(result, spared=spared)
-        # Dedup after ordinary demotion so a new back-reference has a full body.
-        # Hard tail pressure remains a separate, deliberately lossy fallback.
-        pruned += self._dedupe_tool_results(result, call_id_to_tool, spared)
+        # Run pressure demotion before dedup so an older tool result is never
+        # replaced with a duplicate back-reference pointing at a stub demoted in Pass 4.
         if protect_tail_tokens is not None and protect_tail_tokens > 0 and result:
             pruned += self._pressure_demote_tail(
                 result, prune_boundary, protect_tail_tokens, call_id_to_tool, min_prune_chars, spared,
             )
+        pruned += self._dedupe_tool_results(result, call_id_to_tool, spared)
         return result, pruned
 
     def _reset_proactive_prune_rearm(self) -> None:
